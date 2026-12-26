@@ -119,12 +119,12 @@ LOCAL int64_t sctp_tsn_diff(int64_t a, int64_t b)
 }
 /******************************************************************************/
 /* Add to the list of data chunk we have sorted by tsn */
-LOCAL void sctp_add_data(ArkimeSCTP_t *sctp, uint32_t tsn, int which, BSB *const cbsb, int chunkFlags, uint32_t protoId)
+LOCAL void sctp_add_data(ArkimeSCTP_t *sctp, uint32_t tsn, int which, uint16_t streamId, BSB *const cbsb, int chunkFlags, uint32_t protoId)
 {
     int addBefore = 0;
     ArkimeSctpData_t *fsd = 0;
     DLL_FOREACH(sd_, sctp, fsd) {
-        if (tsn == fsd->tsn && which == fsd->which) { // Already have this tsn
+        if (tsn == fsd->tsn && which == fsd->which && streamId == fsd->streamId) { // Already have this tsn
             return;
         }
         if (sctp_tsn_diff(tsn, fsd->tsn) > 0) {
@@ -136,6 +136,7 @@ LOCAL void sctp_add_data(ArkimeSCTP_t *sctp, uint32_t tsn, int which, BSB *const
     ArkimeSctpData_t *sd = ARKIME_TYPE_ALLOC0(ArkimeSctpData_t);
     sd->tsn = tsn;
     sd->which = which;
+    sd->streamId = streamId;
     sd->data = g_memdup(BSB_WORK_PTR(*cbsb), BSB_REMAINING(*cbsb));
     sd->len = BSB_REMAINING(*cbsb);
     sd->flags = chunkFlags;
@@ -149,7 +150,7 @@ LOCAL void sctp_add_data(ArkimeSCTP_t *sctp, uint32_t tsn, int which, BSB *const
 
 #ifdef DEBUG
     DLL_FOREACH(sd_, sctp, fsd) {
-        printf(" tsn %u flags %x which: %d len %u\n", fsd->tsn, fsd->flags, fsd->which, fsd->len);
+        printf(" tsn %u flags %x which: %d stream: %u len %u\n", fsd->tsn, fsd->flags, fsd->which, fsd->streamId, fsd->len);
     }
 #endif
 }
@@ -178,80 +179,53 @@ LOCAL ArkimeSctpStream_t *sctp_get_stream(ArkimeSession_t *session, uint16_t id)
     return stream;
 }
 /******************************************************************************/
-/* Exchange the session's parsers with the stream's, call again to put them back */
-LOCAL void sctp_swap_parsers(ArkimeSession_t *session, ArkimeSctpStream_t *stream)
-{
-    ArkimeParserInfo_t *parserInfo = session->parserInfo;
-    const uint8_t       parserLen = session->parserLen;
-    const uint8_t       parserNum = session->parserNum;
-
-    session->parserInfo = stream->parserInfo;
-    session->parserLen = stream->parserLen;
-    session->parserNum = stream->parserNum;
-
-    stream->parserInfo = parserInfo;
-    stream->parserLen = parserLen;
-    stream->parserNum = parserNum;
-}
-/******************************************************************************/
-LOCAL void sctp_save_streams(ArkimeSession_t *session, int final)
-{
-    GPtrArray *streams = session->sctpData.streams;
-
-    for (guint s = 0; streams && s < streams->len; s++) {
-        ArkimeSctpStream_t *stream = g_ptr_array_index(streams, s);
-        sctp_swap_parsers(session, stream);
-        for (int i = 0; i < session->parserNum; i++) {
-            if (session->parserInfo[i].parserSaveFunc)
-                session->parserInfo[i].parserSaveFunc(session, session->parserInfo[i].uw, final);
-        }
-        sctp_swap_parsers(session, stream);
-    }
-}
-/******************************************************************************/
 /* Send the data to the session's parsers and then to the stream's */
-LOCAL void sctp_send_data(ArkimeSession_t *const session, const uint8_t *data, int len, uint32_t protoId, int which)
+LOCAL void sctp_send_data(ArkimeSession_t *const session, const uint8_t *data, int len, uint32_t protoId, int which, uint16_t streamId)
 {
-    int dir = ARKIME_WHICH_GET_DIR(which);
-    if (session->firstBytesLen[dir] == 0) {
-        session->firstBytesLen[dir] = MIN(8, len);
-        memcpy(session->firstBytes[dir], data, session->firstBytesLen[dir]);
+    if (session->firstBytesLen[which] == 0) {
+        session->firstBytesLen[which] = MIN(8, len);
+        memcpy(session->firstBytes[which], data, session->firstBytesLen[which]);
     }
     arkime_field_int_add(protoIdField, session, (int)protoId);
 
-    // Parsers get just the direction, they use it to index [2] arrays
-    arkime_packet_process_data(session, data, len, dir);
+    ArkimeSctpStream_t *stream = sctp_get_stream(session, streamId);
 
-    ArkimeSctpStream_t *stream = sctp_get_stream(session, ARKIME_WHICH_GET_ID(which));
+    // Classifiers need 2 bytes. They run first since they can add to the session's parsers too
+    if (stream && len >= 2 && (stream->classified & (1 << which)) == 0) {
+        stream->classified |= (1 << which);
+        arkime_session_swap_sctp_parsers(session, stream);
+        session->sctpData.classifying = stream;
+        arkime_parsers_classify_sctp(session, protoId, data, len, which);
+        session->sctpData.classifying = NULL;
+        arkime_session_swap_sctp_parsers(session, stream);
+    }
+
+    arkime_packet_process_data(session, data, len, which);
+
     if (!stream) {
         arkime_session_add_tag(session, "sctp:too-many-streams");
         return;
     }
 
-    sctp_swap_parsers(session, stream);
-    if ((stream->classified & (1 << dir)) == 0) {
-        stream->classified |= (1 << dir);
-        arkime_parsers_classify_sctp(session, protoId, data, len, dir);
-    }
-    arkime_packet_process_data(session, data, len, dir);
-    sctp_swap_parsers(session, stream);
+    arkime_session_swap_sctp_parsers(session, stream);
+    arkime_packet_process_data(session, data, len, which);
+    arkime_session_swap_sctp_parsers(session, stream);
 }
 
 /******************************************************************************/
 /* See if we can reassemble any data */
 LOCAL void sctp_maybe_send(ArkimeSession_t *const session, int which)
 {
-    int               dir = ARKIME_WHICH_GET_DIR(which);
     ArkimeSctpData_t *sd;
 
     /* Advance the expected tsn past queued chunks that are now contiguous,
      * so chunks that arrived out of order are counted as received */
     DLL_FOREACH(sd_, &session->sctpData, sd) {
-        if (ARKIME_WHICH_GET_DIR(sd->which) != dir)
+        if (sd->which != which)
             continue;
-        if (sd->tsn == session->sctpData.tsn[dir]) {
-            session->sctpData.tsn[dir]++;
-        } else if (sctp_tsn_diff(session->sctpData.tsn[dir], sd->tsn) > 0) {
+        if (sd->tsn == session->sctpData.tsn[which]) {
+            session->sctpData.tsn[which]++;
+        } else if (sctp_tsn_diff(session->sctpData.tsn[which], sd->tsn) > 0) {
             break; // Gap before this chunk, can't advance further
         }
     }
@@ -263,11 +237,11 @@ LOCAL void sctp_maybe_send(ArkimeSession_t *const session, int which)
         int               state = 0;
 
         DLL_FOREACH(sd_, &session->sctpData, sd) {
-            if (ARKIME_WHICH_GET_DIR(sd->which) != dir)
+            if (sd->which != which)
                 continue;
 
             // Stop if the expected tsn hasn't passed this chunk yet - earlier chunks are missing
-            if (sctp_tsn_diff(sd->tsn, session->sctpData.tsn[dir]) <= 0)
+            if (sctp_tsn_diff(sd->tsn, session->sctpData.tsn[which]) <= 0)
                 return;
 
             if (state == 0) { // Looking for start
@@ -278,7 +252,7 @@ LOCAL void sctp_maybe_send(ArkimeSession_t *const session, int which)
                 state = 1;
             } else { // Have start, looking for end on the same stream
                 // Fragments of messages on other streams may interleave TSN-wise
-                if (sd->which != fsd->which)
+                if (sd->streamId != fsd->streamId)
                     continue;
                 totalsize += sd->len;
             }
@@ -295,13 +269,13 @@ LOCAL void sctp_maybe_send(ArkimeSession_t *const session, int which)
         uint8_t *data = ARKIME_SIZE_ALLOC("sctp data", totalsize);
         int     off = 0;
         uint32_t protoId = fsd->protoId;
-        int      fwhich = fsd->which;
+        uint16_t streamId = fsd->streamId;
         sd = fsd;
 
         ArkimeSctpData_t *tmpsd;
         DLL_FOREACH_REMOVABLE_START(sd_, &session->sctpData, sd, tmpsd) {
             // Only chunks of this message's direction+stream
-            if (sd->which != fwhich) {
+            if (sd->which != which || sd->streamId != streamId) {
                 continue;
             }
             memcpy(data + off, sd->data, sd->len);
@@ -314,7 +288,7 @@ LOCAL void sctp_maybe_send(ArkimeSession_t *const session, int which)
             }
             ARKIME_TYPE_FREE(ArkimeSctpData_t, sd);
         }
-        sctp_send_data(session, data, totalsize, protoId, fwhich);
+        sctp_send_data(session, data, totalsize, protoId, which, streamId);
         ARKIME_SIZE_FREE("sctp data", data);
     }
 }
@@ -407,7 +381,7 @@ LOCAL int sctp_packet_process(ArkimeSession_t *const session, ArkimePacket_t *co
             if (BSB_IS_ERROR(cbsb))
                 break;
 
-            int which = ARKIME_WHICH_SET_ID(packet->direction, streamId);
+            const int which = packet->direction;
 
             // Only reset the initial TSN if we haven't set it before in each direction
             if ((session->synSet & (1 << packet->direction)) == 0) {
@@ -419,14 +393,14 @@ LOCAL int sctp_packet_process(ArkimeSession_t *const session, ArkimePacket_t *co
                 session->sctpData.tsn[packet->direction]++;
 
                 if (SCTP_DATA_FLAG_SEND_NOW(chunkFlags)) {
-                    sctp_send_data(session, BSB_WORK_PTR(cbsb), BSB_REMAINING(cbsb), payloadProtoId, which);
+                    sctp_send_data(session, BSB_WORK_PTR(cbsb), BSB_REMAINING(cbsb), payloadProtoId, which, streamId);
                 } else {
                     if (DLL_COUNT(sd_, &session->sctpData) > maxSctpOutOfOrderPackets) {
                         arkime_session_add_tag(session, "incomplete-sctp");
                         session->stopTCP = 1;
                         return 1;
                     }
-                    sctp_add_data(&session->sctpData, tsn, which, &cbsb, chunkFlags, payloadProtoId);
+                    sctp_add_data(&session->sctpData, tsn, which, streamId, &cbsb, chunkFlags, payloadProtoId);
                 }
 
                 sctp_maybe_send(session, which);
@@ -438,7 +412,7 @@ LOCAL int sctp_packet_process(ArkimeSession_t *const session, ArkimePacket_t *co
                     session->stopTCP = 1;
                     return 1;
                 }
-                sctp_add_data(&session->sctpData, tsn, which, &cbsb, chunkFlags, payloadProtoId);
+                sctp_add_data(&session->sctpData, tsn, which, streamId, &cbsb, chunkFlags, payloadProtoId);
                 sctp_maybe_send(session, which);
             }
             break;
@@ -559,38 +533,12 @@ LOCAL void sctp_session_free(ArkimeSession_t *session)
         ARKIME_TYPE_FREE(ArkimeSctpData_t, sd);
     }
 
-    GPtrArray *streams = session->sctpData.streams;
-    if (!streams)
-        return;
-
     // The final save of the session's own parsers is right after this
-    sctp_save_streams(session, TRUE);
-
-    for (guint s = 0; s < streams->len; s++) {
-        ArkimeSctpStream_t *stream = g_ptr_array_index(streams, s);
-        for (int i = 0; i < stream->parserNum; i++) {
-            if (stream->parserInfo[i].parserFreeFunc)
-                stream->parserInfo[i].parserFreeFunc(session, stream->parserInfo[i].uw);
-        }
-        if (stream->parserInfo)
-            ARKIME_SIZE_FREE("parserInfo", stream->parserInfo);
-        ARKIME_TYPE_FREE(ArkimeSctpStream_t, stream);
-    }
-    g_ptr_array_free(streams, TRUE);
-    session->sctpData.streams = NULL;
-}
-/******************************************************************************/
-/* The midSave callback is after the record is written, this is before */
-LOCAL uint32_t sctp_pre_save(ArkimeSession_t *session, const uint8_t *UNUSED(data), int final, void *UNUSED(uw))
-{
-    if (!final && session->mProtocol == mProtocolSctp)
-        sctp_save_streams(session, FALSE);
-    return 0;
+    arkime_session_save_sctp_streams(session, TRUE);
 }
 /******************************************************************************/
 void arkime_parser_init()
 {
-    arkime_parsers_add_named_func("arkime_session_pre_save", sctp_pre_save);
     sctp_raw_packet_func = arkime_parsers_get_named_func("sctp_raw_packet");
     maxSctpOutOfOrderPackets = arkime_config_int(NULL, "maxSctpOutOfOrderPackets", 256, 64, 10000);
 
